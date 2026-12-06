@@ -11,6 +11,7 @@ from time import perf_counter
 
 
 ALGORITHM_NAMES = ("Ring", "Recursive Doubling")
+BROADCAST_NAMES = ("Binomial Tree",)
 
 
 def run_worker(args):
@@ -21,6 +22,7 @@ def run_worker(args):
 
     from recursive_doubling_allgather import recursive_doubling_allgather
     from ring_allgather import ring_allgather
+    from binomial_tree_broadcast import binomial_tree_broadcast
 
     torch.set_num_threads(1)
     dist.init_process_group("gloo")
@@ -29,9 +31,11 @@ def run_worker(args):
         world_size = dist.get_world_size()
         results = {}
         for size_kib in sorted(set(args.sizes_kib)):
+            num_elems = size_kib * 1024 // 4
             # Each int32 takes four bytes. Use the source rank as the test data.
             local_chunk = torch.full((size_kib * 1024 // 4,), rank, dtype=torch.int32)
             results[size_kib] = {}
+            ############# all gather #########
             for name, allgather in zip(
                 ALGORITHM_NAMES, (ring_allgather, recursive_doubling_allgather)
             ):
@@ -60,7 +64,28 @@ def run_worker(args):
                     dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
                     samples_ms.append(elapsed.item() * 1000)
                 results[size_kib][name] = median(samples_ms)
+            ########### broadcast ##########
+            for name, broadcast in zip(BROADCAST_NAMES, (binomial_tree_broadcast,)):
+                # Warm up and verify every rank receives rank 0's payload.
+                bcast_buf = torch.full(
+                    (num_elems,), 42 if rank == 0 else -1, dtype=torch.int32
+                )
+                broadcast(bcast_buf, root=0)
+                if not torch.all(bcast_buf == 42).item():
+                    raise RuntimeError(f"{name} returned incorrect data on rank {rank}")
 
+                samples_ms = []
+                elapsed = torch.empty((), dtype=torch.float64)
+                for _ in range(args.repeats):
+                    dist.barrier()
+                    start = perf_counter()
+                    broadcast(bcast_buf, root=0)
+                    duration = perf_counter() - start
+                    elapsed.fill_(duration)
+                    dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+                    samples_ms.append(elapsed.item() * 1000)
+                del bcast_buf
+                results[size_kib][name] = median(samples_ms)
         # Only rank 0 sends the timing table back to the launcher on stdout.
         if rank == 0:
             print(json.dumps(results), flush=True)
@@ -87,10 +112,10 @@ def run_rank_count(rank_count, sizes_kib, args):
     return json.loads(completed.stdout)
 
 
-def save_plot(plt, x_values, measurements, xlabel, title, path, log_x=False):
+def save_plot(plt, x_values, measurements, xlabel, title, path, names=ALGORITHM_NAMES, log_x=False):
     fig, ax = plt.subplots(figsize=(8, 4.5), layout="constrained")
     # Each measurement row is one x-axis setting and contains both timings.
-    for name in ALGORITHM_NAMES:
+    for name in names:
         ax.plot(x_values, [row[name] for row in measurements], marker="o", label=name)
     if log_x:
         ax.set_xscale("log", base=2)
@@ -168,8 +193,23 @@ def main():
         "Number of ranks", f"AllGather at {args.fixed_size_kib:,} KiB per rank",
         rank_path,
     )
-    print(f"Saved {size_path} and {rank_path}")
+    #print(f"Saved {size_path} and {rank_path}")
 
+
+    ####Broadcast
+    bcast_size_path = args.output_dir / "broadcast_vs_message_size.png"
+    bcast_rank_path = args.output_dir / "broadcast_vs_rank_count.png"
+    save_plot(
+        plt, sizes_kib, [results[args.fixed_ranks][str(size)] for size in sizes_kib],
+        "Message size (KiB)", f"Broadcast at {args.fixed_ranks} ranks",
+        bcast_size_path, names=BROADCAST_NAMES, log_x=True,
+    )
+    save_plot(
+        plt, rank_counts, [results[count][str(args.fixed_size_kib)] for count in rank_counts],
+        "Number of ranks", f"Broadcast at {args.fixed_size_kib:,} KiB",
+        bcast_rank_path, names=BROADCAST_NAMES,
+    )
+    print(f"Saved {size_path}, {rank_path}, {bcast_size_path}, and {bcast_rank_path}")
 
 if __name__ == "__main__":
     main()
