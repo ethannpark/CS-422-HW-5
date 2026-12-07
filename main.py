@@ -1,4 +1,4 @@
-"""Benchmark two local Gloo AllGather implementations and plot their results."""
+"""Benchmark local Gloo AllGather and Broadcast implementations and plot their results."""
 
 import argparse
 import json
@@ -10,8 +10,8 @@ import sys
 from time import perf_counter
 
 
-ALGORITHM_NAMES = ("Ring", "Recursive Doubling")
-BROADCAST_NAMES = ("Binomial Tree",)
+ALGORITHM_NAMES = ("Ring", "Recursive Doubling", "Swing")
+BROADCAST_NAMES = ("Binomial Tree", "Binary Tree")
 
 
 def run_worker(args):
@@ -22,7 +22,9 @@ def run_worker(args):
 
     from recursive_doubling_allgather import recursive_doubling_allgather
     from ring_allgather import ring_allgather
+    from swing_allgather import swing_allgather
     from binomial_tree_broadcast import binomial_tree_broadcast
+    from binary_tree_broadcast import binary_tree_broadcast
 
     torch.set_num_threads(1)
     dist.init_process_group("gloo")
@@ -37,7 +39,7 @@ def run_worker(args):
             results[size_kib] = {}
             ############# all gather #########
             for name, allgather in zip(
-                ALGORITHM_NAMES, (ring_allgather, recursive_doubling_allgather)
+                ALGORITHM_NAMES, (ring_allgather, recursive_doubling_allgather, swing_allgather)
             ):
                 # Warm up and check every rank's result before taking measurements.
                 chunks = allgather(local_chunk)
@@ -65,7 +67,9 @@ def run_worker(args):
                     samples_ms.append(elapsed.item() * 1000)
                 results[size_kib][name] = median(samples_ms)
             ########### broadcast ##########
-            for name, broadcast in zip(BROADCAST_NAMES, (binomial_tree_broadcast,)):
+            for name, broadcast in zip(
+                BROADCAST_NAMES, (binomial_tree_broadcast, binary_tree_broadcast)
+            ):
                 # Warm up and verify every rank receives rank 0's payload.
                 bcast_buf = torch.full(
                     (num_elems,), 42 if rank == 0 else -1, dtype=torch.int32
@@ -150,7 +154,7 @@ def main():
     rank_counts = sorted(set(args.ranks))
     sizes_kib = sorted(set(args.sizes_kib))
     if any(count < 1 or count & (count - 1) for count in [*rank_counts, args.fixed_ranks]):
-        parser.error("Rank counts must be positive powers of two for Recursive Doubling.")
+        parser.error("Rank counts must be positive powers of two for Recursive Doubling and Swing.")
     if min(*sizes_kib, args.fixed_size_kib, args.repeats) < 1:
         parser.error("Message sizes and repeat count must be positive.")
     if not 1 <= args.port <= 65535:
